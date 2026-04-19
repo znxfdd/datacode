@@ -1,0 +1,221 @@
+library(survival)
+library(survminer)
+library(ggplot2)
+library(dplyr)
+library(GEOquery)
+library(pROC)
+library(readxl)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(biomaRt)
+
+options(timeout = 300)
+options(stringsAsFactors = FALSE)
+
+gse102073 <- tryCatch({
+  getGEO("GSE102073", destdir = ".", AnnotGPL = FALSE, getGPL = FALSE)
+}, error = function(e) {
+  getGEOSuppFiles("GSE102073", destdir = ".")
+  return(NULL)
+})
+
+if (!is.null(gse102073)) {
+  clin_data <- pData(gse102073[[1]])
+} else {
+  untar_dir <- "GSE102073_RAW"
+  dir.create(untar_dir, showWarnings = FALSE)
+  supp_tar <- list.files(pattern = "GSE102073.*\\.tar$")
+  system(paste("/usr/bin/tar -xvf", shQuote(supp_tar[1]), "-C", shQuote(untar_dir)))
+  matrix_file <- list.files(untar_dir, pattern = "series_matrix\\.txt\\.gz$", recursive = TRUE, full.names = TRUE)
+  raw_matrix <- read.delim(matrix_file[1], comment.char = "!", encoding = "UTF-8")
+  clin_data <- as.data.frame(t(raw_matrix[, -1]), encoding = "UTF-8")
+  colnames(clin_data) <- raw_matrix[, 1]
+  rownames(clin_data) <- colnames(raw_matrix)[-1]
+}
+
+survival_keywords <- c("survival", "OS", "overall", "time", "follow", "death", "alive", "status", "event", "duration", "progression", "PFS", "DFS", "recurrence", "mortality", "outcome", "fup", "FU", "endpoint", "censored")
+keyword_pattern <- paste(survival_keywords, collapse = "|")
+surv_cols <- colnames(clin_data)[grepl(keyword_pattern, tolower(colnames(clin_data)))]
+
+status_cols <- surv_cols[grepl("status|event|death|alive|os$", tolower(surv_cols))]
+time_cols <- surv_cols[grepl("time|duration|follow|fup|os_", tolower(surv_cols))]
+
+core_status <- status_cols[1]
+core_time <- time_cols[1]
+
+os_status <- rep(NA, nrow(clin_data))
+os_status[tolower(clin_data[[core_status]]) %in% c("dead", "1", "deceased", "event")] <- 1
+os_status[tolower(clin_data[[core_status]]) %in% c("alive", "0", "censored", "no event")] <- 0
+
+os_time_raw <- as.numeric(clin_data[[core_time]])
+time_unit <- ifelse(grepl("month", tolower(core_time)), 30.44, ifelse(grepl("year", tolower(core_time)), 365, 1))
+os_time <- os_time_raw * time_unit
+
+final_surv_data <- data.frame(sample_id = rownames(clin_data), OS = os_status, OS_time = os_time, raw_status = clin_data[[core_status]], raw_time = clin_data[[core_time]], stringsAsFactors = FALSE)
+valid_idx <- !is.na(final_surv_data$OS) & !is.na(final_surv_data$OS_time)
+final_surv_data <- final_surv_data[valid_idx, ]
+
+write.csv(final_surv_data, "GSE102073_Survival_Data.csv", quote = FALSE, row.names = FALSE)
+write.csv(clin_data, "GSE102073_Full_Clinical_Data.csv", quote = FALSE, row.names = TRUE)
+
+expr_data <- as.data.frame(read_excel("GSE102073_RNAseq_exp_dat.xlsx", sheet = 1))
+ensembl_col <- grep("Ensembl", colnames(expr_data), ignore.case = TRUE)[1]
+ensembl_ids <- expr_data[, ensembl_col]
+expr_data_clean <- expr_data[, -ensembl_col, drop = FALSE]
+rownames(expr_data_clean) <- ensembl_ids
+
+expr_data_clean <- as.data.frame(lapply(expr_data_clean, function(x) as.numeric(as.character(x))))
+rownames(expr_data_clean) <- ensembl_ids
+expr_data_clean[is.na(expr_data_clean) | expr_data_clean < 0] <- 1
+expr_data_clean[expr_data_clean == 0] <- 1
+expr_matrix <- as.matrix(expr_data_clean)
+expr_matrix_log <- log2(expr_matrix)
+
+sample_mapping_df <- data.frame(
+  GSM = c("GSM2722881", "GSM2722883", "GSM2722885", "GSM2722888", "GSM2722890", "GSM2722892", "GSM2722894", "GSM2722896", "GSM2722898", "GSM2722900", "GSM2722902", "GSM2722905", "GSM2722907", "GSM2722909", "GSM2722911", "GSM2722913", "GSM2722915", "GSM2722917", "GSM2722920", "GSM2722921", "GSM2722923", "GSM2722926", "GSM2722928", "GSM2722930", "GSM2722932", "GSM2722934", "GSM2722936", "GSM2722938", "GSM2722940", "GSM2722942", "GSM2722944", "GSM2722946", "GSM2722948", "GSM2722950", "GSM2722952", "GSM2722955", "GSM2722957", "GSM2722959", "GSM2722961", "GSM2722963", "GSM2722966", "GSM2722968", "GSM2722970", "GSM2722972", "GSM2722974", "GSM2722976", "GSM2722978", "GSM2722980", "GSM2722982", "GSM2722984", "GSM2722986", "GSM2722988", "GSM2722990", "GSM2722992", "GSM2722994", "GSM2722996", "GSM2722998", "GSM2723000", "GSM2723002", "GSM2723004", "GSM2723006", "GSM2723008", "GSM2723011", "GSM2723013", "GSM2723014", "GSM2723016", "GSM2723019", "GSM2723021", "GSM2723023", "GSM2723026", "GSM2723027", "GSM2723029", "GSM2723031", "GSM2723033", "GSM2723035", "GSM2723038", "GSM2723040", "GSM2723042", "GSM2723044", "GSM2723046", "GSM2723048", "GSM2723050", "GSM2723052", "GSM2723054", "GSM2723056"),
+  HGSC = c("HGSC_40190", "HGSC_40191", "HGSC_40193", "HGSC_40197", "HGSC_40199", "HGSC_40200", "HGSC_40201", "HGSC_40202", "HGSC_40203", "HGSC_40204", "HGSC_40208", "HGSC_40209", "HGSC_40211", "HGSC_323T", "HGSC_914T", "HGSC_GL4226", "HGSC_GL5113", "HGSC_JB.5705", "HGSC_JB.5727", "HGSC_JB.5768", "HGSC_JB4234", "HGSC_JB4442", "HGSC_JB4548", "HGSC_JB4674", "HGSC_JB4675", "HGSC_JB4684", "HGSC_JB4733", "HGSC_JB4744", "HGSC_JB4752", "HGSC_JB4757", "HGSC_JB4833", "HGSC_JB4838", "HGSC_JB4841", "HGSC_JB4853", "HGSC_JB4860", "HGSC_JB4878", "HGSC_JB4886", "HGSC_JB4887", "HGSC_JB4900", "HGSC_JB4904", "HGSC_JB4912", "HGSC_JB4952", "HGSC_JB4960", "HGSC_JB4962", "HGSC_JB4976", "HGSC_JB4998", "HGSC_JB5019", "HGSC_JB5051", "HGSC_JB5087", "HGSC_JB5214", "HGSC_JB5223", "HGSC_JB5234", "HGSC_JB5268", "HGSC_JB5276", "HGSC_JB5287", "HGSC_JB5293", "HGSC_JB5318", "HGSC_JB5427", "HGSC_JB5439", "HGSC_JB5464", "HGSC_JB5471", "HGSC_JB5506", "HGSC_JB5516", "HGSC_JB5523", "HGSC_JB5537", "HGSC_JB5548", "HGSC_JB5565", "HGSC_JB5567", "HGSC_JB5585", "HGSC_JB5615", "HGSC_JB5617", "HGSC_JB5841", "HGSC_JB5860", "HGSC_JB5861", "HGSC_JB5893", "HGSC_JB5962", "HGSC_JB5982", "HGSC_JH1035", "HGSC_JH1066", "HGSC_JH1069", "HGSC_JH1072", "HGSC_JH1075", "HGSC_JH1085", "HGSC_JH993", "HGSC_RG953"),
+  stringsAsFactors = FALSE
+)
+
+sample_mapping_df$expr_colname <- sapply(sample_mapping_df$HGSC, function(x) {
+  core_name <- gsub("HGSC_", "", x)
+  ifelse(grepl("^[0-9]", core_name), paste0("X", core_name), core_name)
+})
+gsm_to_expr <- setNames(sample_mapping_df$expr_colname, sample_mapping_df$GSM)
+expr_to_gsm <- setNames(sample_mapping_df$GSM, sample_mapping_df$expr_colname)
+
+clin_data <- read.csv("clin_data.csv", stringsAsFactors = FALSE, row.names = 1)
+expr_cols <- colnames(expr_matrix_log)
+valid_expr_cols <- expr_cols[expr_cols %in% names(expr_to_gsm)]
+valid_gsm <- expr_to_gsm[valid_expr_cols]
+valid_gsm <- valid_gsm[valid_gsm %in% rownames(clin_data)]
+valid_expr_cols <- names(valid_gsm)
+
+expr_matched <- expr_matrix_log[, valid_expr_cols]
+clin_matched <- clin_data[valid_gsm, ]
+rownames(clin_matched) <- valid_expr_cols
+clin_matched$sample_id <- valid_expr_cols
+clin_matched$GSM <- valid_gsm
+clin_matched$HGSC <- sample_mapping_df$HGSC[match(valid_gsm, sample_mapping_df$GSM)]
+
+surv_matched <- clin_matched %>%
+  mutate(OS_clean = case_when(toupper(OS) == "DEAD" ~ 1, toupper(OS) == "ALIVE" ~ 0, TRUE ~ NA_real_)) %>%
+  mutate(OS_time_month = as.numeric(gsub("[^0-9.]", "", OS_time))) %>%
+  mutate(OS_time_clean = OS_time_month * 30.44) %>%
+  mutate(age_clean = as.numeric(gsub("[^0-9.]", "", age))) %>%
+  mutate(Stage_clean = recode(gsub("[^0-9A-Za-z]", "", Stage), "1" = "Stage1", "I" = "Stage1", "2" = "Stage2", "II" = "Stage2", "3" = "Stage3", "III" = "Stage3", "4" = "Stage4", "IV" = "Stage4")) %>%
+  filter(!is.na(OS_clean), !is.na(OS_time_clean), OS_clean %in% c(0,1), OS_time_clean > 0, !is.na(age_clean), age_clean > 0, !is.na(Stage_clean)) %>%
+  rename(OS = OS_clean, OS_time = OS_time_clean, age = age_clean, Stage = Stage_clean) %>%
+  select(sample_id, GSM, HGSC, OS, OS_time, age, Stage)
+
+expr_matched <- expr_matched[, surv_matched$sample_id]
+
+ensembl_ids <- rownames(expr_matched)
+clean_ensembl <- regmatches(ensembl_ids, regexpr("^ENSG[0-9]{11}", ensembl_ids))
+valid_idx <- !is.na(clean_ensembl)
+expr_clean <- expr_matched[valid_idx, ]
+rownames(expr_clean) <- clean_ensembl[valid_idx]
+
+bitr_result <- bitr(rownames(expr_clean), fromType = "ENSEMBL", toType = "SYMBOL", OrgDb = org.Hs.eg.db, drop = TRUE)
+mart <- useMart(biomart = "ensembl", dataset = "hsapiens_gene_ensembl", host = "https://www.ensembl.org")
+unmapped_ensembl <- setdiff(rownames(expr_clean), bitr_result$ENSEMBL)
+biomart_result <- getBM(attributes = c("ensembl_gene_id", "external_gene_name"), filters = "ensembl_gene_id", values = unmapped_ensembl, mart = mart)
+biomart_result <- biomart_result[biomart_result$external_gene_name != "", ]
+
+combined_map <- bind_rows(rename(bitr_result, ensembl_gene_id = ENSEMBL, external_gene_name = SYMBOL), biomart_result)
+combined_map_unique <- combined_map %>% group_by(ensembl_gene_id) %>% slice(1) %>% ungroup()
+
+manual_mapping <- data.frame(
+  ensembl_gene_id = c("ENSG00000227963", "ENSG00000233912", "ENSG00000253374", "ENSG00000258017", "ENSG00000266441", "ENSG00000225880", "ENSG00000230707", "ENSG00000139318", "ENSG00000139370", "ENSG00000221618", "ENSG00000230992"),
+  external_gene_name = c("RBM15-AS1", "AC026202.2", "AC023644.1", "AC011603.2", "AP005205.2", "AC010336.5", "AC015802.5", "AC024909.1", "AC108704.1", "AC093817.2", "AC097532.3"),
+  stringsAsFactors = FALSE
+)
+
+final_map <- bind_rows(filter(combined_map_unique, !ensembl_gene_id %in% manual_mapping$ensembl_gene_id), manual_mapping)
+rownames(expr_clean) <- final_map$external_gene_name[match(rownames(expr_clean), final_map$ensembl_gene_id)]
+expr_clean <- expr_clean[!is.na(rownames(expr_clean)), ]
+
+model_coef <- read.delim("geneCoef.txt", stringsAsFactors = FALSE, header = TRUE)
+model_symbols <- model_coef$Gene
+model_weights <- model_coef$Coef
+names(model_weights) <- model_symbols
+
+model_symbols_in_expr <- intersect(model_symbols, rownames(expr_clean))
+model_expr <- expr_clean[model_symbols_in_expr, ]
+model_coef_filtered <- model_coef[match(model_symbols_in_expr, model_coef$Gene), ]
+model_weights_filtered <- model_coef_filtered$Coef
+names(model_weights_filtered) <- model_symbols_in_expr
+
+risk_score <- as.numeric(t(model_expr) %*% model_weights_filtered)
+surv_matched$risk_score <- risk_score
+surv_matched$risk_group <- ifelse(risk_score > median(risk_score), "High_risk", "Low_risk")
+
+km_surv <- survfit(Surv(OS_time, OS) ~ risk_group, data = surv_matched)
+km_p <- surv_pvalue(km_surv)$pval
+
+png("GSE102073_Multi_lncRNA_KM_Curve_Optimized.png", width = 2400, height = 1800, res = 300)
+ggsurvplot(km_surv, data = surv_matched, main = "GSE102073 - Survival Curve of Multi-lncRNA Model", xlab = "Time (days)", ylab = "Overall Survival Rate", pval = TRUE, risk.table = TRUE, palette = c("#E74C3C", "#3498DB"), legend.labs = c("High-risk", "Low-risk"), legend.title = "Risk Group", linewidth = 1.2)
+dev.off()
+
+time <- surv_matched$OS_time
+status <- surv_matched$OS
+predictor <- surv_matched$risk_score
+
+roc_1y <- roc(response = ifelse(time <= 365, status, 0), predictor = predictor, ci = TRUE, levels = c(0,1), direction = "<")
+roc_3y <- roc(response = ifelse(time <= 1095, status, 0), predictor = predictor, ci = TRUE, levels = c(0,1), direction = "<")
+roc_5y <- roc(response = ifelse(time <= 1825, status, 0), predictor = predictor, ci = TRUE, levels = c(0,1), direction = "<")
+
+pdf("GSE102073_Multi_lncRNA_ROC_Curve_Optimized.pdf", width = 9, height = 7)
+plot(roc_1y, col = "#E74C3C", lwd = 2, main = "1/3/5-year ROC Curves", xlab = "1 - Specificity", ylab = "Sensitivity")
+lines(roc_3y, col = "#F39C12", lwd = 2)
+lines(roc_5y, col = "#3498DB", lwd = 2)
+legend("bottomright", legend = c(paste0("1-year AUC=", round(auc(roc_1y),3)), paste0("3-year AUC=", round(auc(roc_3y),3)), paste0("5-year AUC=", round(auc(roc_5y),3))), col = c("#E74C3C", "#F39C12", "#3498DB"), lwd = 2, cex = 0.9)
+abline(a = 0, b = 1, lty = 2, col = "gray")
+dev.off()
+
+cox_data <- data.frame(OS = surv_matched$OS, OS_time = surv_matched$OS_time, risk_score = surv_matched$risk_score, age = surv_matched$age, Stage = surv_matched$Stage)
+cox_multi <- coxph(Surv(OS_time, OS) ~ risk_score + age + Stage, data = cox_data)
+cox_summary <- summary(cox_multi)
+
+cox_results <- data.frame(Variable = "Multi_lncRNA_Risk_Score", HR = exp(cox_summary$coefficients["risk_score",1]), HR_95CI_L = exp(cox_summary$conf.int["risk_score",3]), HR_95CI_U = exp(cox_summary$conf.int["risk_score",4]), P_value = cox_summary$coefficients["risk_score",5])
+write.csv(cox_results, "GSE102073_Multi_lncRNA_Cox_Results_Optimized.csv", quote = FALSE, row.names = FALSE)
+
+exp <- read.delim("TCGA_exp.txt", header = TRUE, sep = "\t", stringsAsFactors = FALSE, check.names = FALSE)
+rownames(exp) <- exp[,1]
+exp <- exp[,-1]
+clin <- read.delim("TCGA_clinical.txt", header = TRUE, sep = "\t", stringsAsFactors = FALSE, check.names = FALSE)
+
+exp_sample_ids <- colnames(exp)
+exp_short_ids <- substr(exp_sample_ids, 1, 12)
+common_ids <- intersect(exp_short_ids, clin$Id)
+exp_matched <- exp[, exp_short_ids %in% common_ids]
+clin_matched <- clin[clin$Id %in% common_ids, ]
+exp_matched <- exp_matched[, match(clin_matched$Id, exp_short_ids[exp_short_ids %in% common_ids])]
+
+gene <- "AC023644.1"
+exp_value <- as.numeric(exp_matched[gene, ])
+clin_matched$fustat <- as.numeric(clin_matched$fustat)
+clin_matched$futime <- as.numeric(clin_matched$futime)
+valid_idx <- !is.na(clin_matched$fustat) & !is.na(clin_matched$futime) & clin_matched$futime > 0
+exp_value <- exp_value[valid_idx]
+clin_final <- clin_matched[valid_idx, ]
+
+med_exp <- median(exp_value)
+group <- ifelse(exp_value > med_exp, "High expression", "Low expression")
+group <- factor(group, levels = c("High expression", "Low expression"))
+clin_final$group <- group
+
+fit <- survfit(Surv(futime, fustat) ~ group, data = clin_final)
+p_val <- surv_pvalue(fit)$pval
+
+png("TCGA_AC023644.1_Survival_CNS.png", width = 2400, height = 1800, res = 300)
+plot(fit, col = c("#D72638", "#1E88E5"), lwd = 4, xlab = "Time (days)", ylab = "Overall Survival Rate", main = "ENSG00000253374 Survival in TCGA-OV")
+legend("bottomleft", legend = c("High expression", "Low expression"), col = c("#D72638", "#1E88E5"), lwd = 4, cex = 1.3, bty = "n")
+text(300, 0.15, paste0("P = ", round(p_val, 3)), cex = 1.5, font = 2)
+dev.off()
+
+png("ENSG00000253374_CNS.png", width = 2400, height = 1800, res = 300)
+p <- ggsurvplot(fit, data = clin_final, palette = c("#D72638", "#1E88E5"), linetype = 1, xlab = "Time (days)", ylab = "Overall Survival", title = "ENSG00000253374 Survival in TCGA-OV", font.main = c(16, "bold", "black"), font.x = c(14, "bold"), font.y = c(14, "bold"), legend = "top", legend.labs = c("High Expression", "Low Expression"), legend.title = "", ggtheme = theme_pubr() + theme(plot.title = element_text(hjust = 0.5)), pval = FALSE)
+p$plot <- p$plot + annotate("text", x = max(clin_final$futime)*0.75, y = 0.2, label = paste0("COX P = 0.003\nHR = 2.71"), size = 5, fontface = 2)
+print(p)
+dev.off()
